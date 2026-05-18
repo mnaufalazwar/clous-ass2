@@ -1,0 +1,27 @@
+# Optional overrides — copy to terraform.tfvars (gitignored)
+
+# AWS Academy / Learner Lab — use the profile block name from ~/.aws/credentials
+aws_profile = "academy"
+
+# Academy: only us-east-1 or us-west-2. Default in variables.tf is us-east-1.
+# aws_region = "us-west-2"
+
+# If Vocareum denies iam:CreateRole, set an existing EC2 instance profile name (IAM → Instance profiles).
+# existing_ec2_instance_profile_name = "LabInstanceProfile"
+
+# project_name = "pdf-rag"
+
+# Instance sizes (respect Learner Lab limits)
+# instance_type_web    = "t3.small"
+# instance_type_worker = "t3.small"
+# db_instance_class    = "db.t3.micro"
+
+# Web ASG
+# web_asg_desired = 1
+# web_asg_max     = 2
+
+# Lock ALB to your IP (example)
+# alb_ingress_cidr_blocks = ["203.0.113.10/32"]
+
+# Optional SSH to web/worker ENIs (otherwise use SSM Session Manager only)
+# ssh_ingress_cidr_blocks = ["203.0.113.10/32"]
