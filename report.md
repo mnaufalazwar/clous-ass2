@@ -17,19 +17,88 @@ The central architectural challenge is decoupling the HTTP upload request from t
 
 ## 2. Architecture Diagram
 
-> **Note:** Replace this placeholder with a draw.io diagram before submission. The diagram must show all components listed below using AWS architectural icon styles.
+```
+┌──────────────────────────────────────────────────────────────────────────────────────────────────┐
+│                                        AWS Cloud  (us-east-1)                                    │
+│                                                                                                  │
+│  ┌─────────────────────────────────────────────────────────────────────────────────────────────┐ │
+│  │                                   VPC  10.0.0.0/16                                         │ │
+│  │                                                                                             │ │
+│  │        ① User HTTP :80                                                                      │ │
+│  │         │                                                                                   │ │
+│  │         ▼  [Internet Gateway]                                                               │ │
+│  │  ┌──────────────────────────────────────────────────────────────────────────┐               │ │
+│  │  │                  Public Subnets                                          │               │ │
+│  │  │  ┌─────────────────────────┐      ┌─────────────────────────┐           │               │ │
+│  │  │  │  AZ-1  10.0.1.0/24     │      │  AZ-2  10.0.2.0/24     │           │               │ │
+│  │  │  │  ┌───────────────────┐  │      │                         │           │               │ │
+│  │  │  │  │   NAT Gateway     │  │      │                         │           │               │ │
+│  │  │  │  └─────────┬─────────┘  │      │                         │           │               │ │
+│  │  │  └────────────┼────────────┘      └─────────────────────────┘           │               │ │
+│  │  │               │ (outbound for private instances)                         │               │ │
+│  │  │  ┌────────────────────────────────────────────────────────┐             │               │ │
+│  │  │  │         Application Load Balancer  (pdf-rag-alb)       │             │               │ │
+│  │  │  │              HTTP Listener :80  →  Target Group :5000  │             │               │ │
+│  │  │  └────────────────────────────┬───────────────────────────┘             │               │ │
+│  │  └───────────────────────────────┼─────────────────────────────────────────┘               │ │
+│  │                                  │ ②                                                        │ │
+│  │  ┌───────────────────────────────┼─────────────────────────────────────────────────────┐   │ │
+│  │  │                  Private Subnets                                                     │   │ │
+│  │  │  ┌────────────────────────────┴────────────┐  ┌──────────────────────────────────┐  │   │ │
+│  │  │  │  AZ-1  10.0.11.0/24                     │  │  AZ-2  10.0.12.0/24             │  │   │ │
+│  │  │  │                                          │  │                                  │  │   │ │
+│  │  │  │  ┌──────────────────────────────────┐   │  │                                  │  │   │ │
+│  │  │  │  │  Web ASG  (pdf-rag-asg-web)      │   │  │                                  │  │   │ │
+│  │  │  │  │  ┌────────────────────────────┐  │   │  │                                  │  │   │ │
+│  │  │  │  │  │  EC2 t3.small              │  │   │  │                                  │  │   │ │
+│  │  │  │  │  │  Flask app.py  :5000       │  │──③──▶  S3  pdf-rag-uploads-14fab43a    │  │   │ │
+│  │  │  │  │  │  (desired=1, max=2)        │  │   │  │   uploads/   (PDFs)              │  │   │ │
+│  │  │  │  │  └────────────────────────────┘  │   │  │   bootstrap/ (app code)          │  │   │ │
+│  │  │  │  └──────────────────────────────────┘   │  │         │ ④                      │  │   │ │
+│  │  │  │                    ⑨ (SELECT)            │  │         ▼                        │  │   │ │
+│  │  │  │  ┌──────────────────────────────────┐   │  │  SNS  pdf-rag-s3-upload-events   │  │   │ │
+│  │  │  │  │  Worker ASG  (pdf-rag-worker-    │   │  │         │ ⑤ fan-out              │  │   │ │
+│  │  │  │  │    fixed)  desired=1             │   │  │    ┌────┴──────────────────┐     │  │   │ │
+│  │  │  │  │  ┌────────────────────────────┐  │   │  │    ▼                       ▼     │  │   │ │
+│  │  │  │  │  │  EC2 t3.small              │──⑥──▶  │  SQS               SQS          │  │   │ │
+│  │  │  │  │  │  worker_fixed_size.py      │  │   │  │  pdf-rag-          pdf-rag-     │  │   │ │
+│  │  │  │  │  └────────────────────────────┘  │   │  │  fixed-size        paragraph-   │  │   │ │
+│  │  │  │  └──────────────────────────────────┘   │  │       │            aware  │      │  │   │ │
+│  │  │  │           ⑧ (INSERT chunks)             │  │       │ ⑥             ⑥ │      │  │   │ │
+│  │  │  │  ┌──────────────────────────────────┐   │  │       ▼               ▼  │      │  │   │ │
+│  │  │  │  │  Worker ASG  (pdf-rag-worker-    │   │  └───────────────────────────┘      │  │   │ │
+│  │  │  │  │    paragraph)  desired=1         │   │                                     │  │   │ │
+│  │  │  │  │  ┌────────────────────────────┐  │   │                                     │  │   │ │
+│  │  │  │  │  │  EC2 t3.small              │──⑥──▶                                     │  │   │ │
+│  │  │  │  │  │  worker_paragraph_aware.py │  │   │                                     │  │   │ │
+│  │  │  │  │  └────────────────────────────┘  │   │                                     │  │   │ │
+│  │  │  │  └──────────────────────────────────┘   │                                     │  │   │ │
+│  │  │  │           ⑧ (INSERT chunks)             │                                     │  │   │ │
+│  │  │  │  ┌─────────────────────────────────────────────────────────────────────────┐  │   │ │
+│  │  │  │  │  RDS PostgreSQL 15  (pdf-rag-postgres)  db.t3.micro                     │  │   │ │
+│  │  │  │  │  DB Subnet Group across AZ-1 and AZ-2  —  not publicly accessible       │  │   │ │
+│  │  │  │  └─────────────────────────────────────────────────────────────────────────┘  │   │ │
+│  │  │  └──────────────────────────────────────────┘  └──────────────────────────────────┘  │   │ │
+│  │  └─────────────────────────────────────────────────────────────────────────────────────┘   │ │
+│  └─────────────────────────────────────────────────────────────────────────────────────────────┘ │
+└──────────────────────────────────────────────────────────────────────────────────────────────────┘
 
-The diagram should include:
-
-- Custom VPC (`10.0.0.0/16`) spanning two availability zones
-- Public subnets (`10.0.1.0/24`, `10.0.2.0/24`) containing: Internet Gateway, NAT Gateway, Application Load Balancer
-- Private subnets (`10.0.11.0/24`, `10.0.12.0/24`) containing: Web ASG EC2 instances, Worker ASG EC2 instances (×2), RDS PostgreSQL
-- Amazon S3 bucket (outside VPC)
-- Amazon SNS topic with fan-out arrows to both SQS queues
-- Two Amazon SQS queues, each connected to its respective worker instance
-- Arrows showing: user → ALB → web EC2 → S3 (upload), S3 → SNS → SQS → worker EC2 → RDS, web EC2 → RDS (read results)
+Data Flow:
+  ① User  ──HTTP :80──▶  Internet Gateway  ──▶  ALB
+  ② ALB  ──HTTP :5000──▶  Web EC2 (Flask)
+  ③ Web EC2  ──PutObject──▶  S3  uploads/<key>.pdf
+  ④ S3  ──ObjectCreated event──▶  SNS
+  ⑤ SNS  ──fan-out (raw delivery)──▶  SQS fixed-size  +  SQS paragraph-aware
+  ⑥ Worker EC2  ──ReceiveMessage (long-poll)──▶  SQS  (each worker its own queue)
+  ⑦ Worker EC2  ──GetObject──▶  S3  (download PDF for processing)
+  ⑧ Worker EC2  ──INSERT chunks, UPDATE status──▶  RDS
+  ⑨ Web EC2  ──SELECT documents / chunks / results──▶  RDS
+  ⑩ Web & Worker EC2  ──outbound via NAT Gateway──▶  S3, SQS, SSM endpoints
+```
 
 **Figure 1.** Architecture of the deployed PDF RAG comparison application.
+
+> **Note:** Recreate this diagram in draw.io using AWS architectural icons before submission. Hand-drawn or ASCII diagrams are not accepted for marking.
 
 ---
 
