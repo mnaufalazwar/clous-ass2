@@ -20,43 +20,123 @@ The key architectural decision is decoupling the HTTP upload request from the ch
 > **Replace this with a draw.io diagram before submission.**
 
 ```
-┌─────────────────────────────────────────────────────────────────────────────────────┐
-│                              AWS Cloud  (us-east-1)                                 │
-│  ┌──────────────────────────────────────────────────────────────────────────────┐   │
-│  │                          VPC  10.0.0.0/16                                    │   │
-│  │  ┌──────────────────────────────────────────────────────────────────────┐    │   │
-│  │  │  Public Subnets                                                      │    │   │
-│  │  │  AZ-1 (10.0.1.0/24)              AZ-2 (10.0.2.0/24)                 │    │   │
-│  │  │  [NAT Gateway]                                                        │    │   │
-│  │  │  [Application Load Balancer  pdf-rag-alb  HTTP:80 → TG:5000]         │    │   │
-│  │  └────────────────────────────────────┬─────────────────────────────────┘    │   │
-│  │                          ② ALB→Flask  │                                      │   │
-│  │  ┌─────────────────────────────────────────────────────────────────────────┐ │   │
-│  │  │  Private Subnets                                                        │ │   │
-│  │  │  AZ-1 (10.0.11.0/24)                      AZ-2 (10.0.12.0/24)          │ │   │
-│  │  │                                                                         │ │   │
-│  │  │  [Web ASG: EC2 t3.small]  ──③ PutObject──▶  [S3: pdf-rag-uploads-     │ │   │
-│  │  │   app.py Flask :5000                          14fab43a  uploads/]       │ │   │
-│  │  │          │ ⑨ SELECT                                    │ ④ ObjectCreated│ │   │
-│  │  │          ▼                                              ▼               │ │   │
-│  │  │  [RDS PostgreSQL 15]          [SNS: pdf-rag-s3-upload-events]          │ │   │
-│  │  │   pdf-rag-postgres                  ⑤│ fan-out              ⑤│        │ │   │
-│  │  │   db.t3.micro                        ▼                        ▼        │ │   │
-│  │  │          ▲                [SQS: pdf-rag-    [SQS: pdf-rag-             │ │   │
-│  │  │          │ ⑧ INSERT        fixed-size]       paragraph-aware]          │ │   │
-│  │  │          │                      │ ⑥ poll            │ ⑥ poll          │ │   │
-│  │  │  [Worker ASG: EC2 t3.small] ◀───┘                   │                 │ │   │
-│  │  │   worker_fixed_size.py                               │                 │ │   │
-│  │  │  [Worker ASG: EC2 t3.small] ◀─────────────────────── ┘                │ │   │
-│  │  │   worker_paragraph_aware.py        ⑦ GetObject from S3                │ │   │
-│  │  └─────────────────────────────────────────────────────────────────────────┘ │   │
-│  └──────────────────────────────────────────────────────────────────────────────┘   │
-└─────────────────────────────────────────────────────────────────────────────────────┘
+                    ┌─────────────────────────────────────────────────────────────────────────────────────────────┐
+  ① HTTP :80        │  AWS Cloud  (us-east-1)                                                                     │
+  User/Browser      │                                                                                             │
+      │             │  ┌──────────────────────────────────────────────────────────────────────────────────────┐  │
+      │             │  │  VPC  vpc-0ffcfa08eca293100  (10.0.0.0/16)                                          │  │
+      ▼             │  │                                                                                      │  │
+ [Internet]         │  │  ┌───────────────────────────────────────────────────────────────────────────────┐  │  │
+      │             │  │  │  Public Subnets                                                                │  │  │
+      ▼             │  │  │                                                                                │  │  │
+[Internet Gateway]  │  │  │  ┌───────────────────────────────┐  ┌───────────────────────────────┐        │  │  │
+      │             │  │  │  │  AZ-1                          │  │  AZ-2                          │        │  │  │
+      │             │  │  │  │  subnet-0bb725988acfe1004      │  │  subnet-08ea15a91f68f5857      │        │  │  │
+      │             │  │  │  │  10.0.1.0/24                  │  │  10.0.2.0/24                  │        │  │  │
+      │             │  │  │  │                               │  │                               │        │  │  │
+      │             │  │  │  │  ┌─────────────────────────┐  │  │                               │        │  │  │
+      │             │  │  │  │  │   NAT Gateway            │  │  │                               │        │  │  │
+      │             │  │  │  │  │   (pdf-rag-nat-eip)      │  │  │                               │        │  │  │
+      │             │  │  │  │  └────────────┬────────────┘  │  │                               │        │  │  │
+      │             │  │  │  └───────────────┼───────────────┘  └───────────────────────────────┘        │  │  │
+      │             │  │  │                 │ outbound only                                               │  │  │
+      │             │  │  │  ┌──────────────────────────────────────────────────────────────────────┐    │  │  │
+      └─────────────┼──┼──┼─▶│  Application Load Balancer  (pdf-rag-alb)                           │    │  │  │
+                    │  │  │  │  Scheme: internet-facing   Security Group: pdf-rag-alb-sg            │    │  │  │
+                    │  │  │  │  Listener: HTTP :80  ──▶  Target Group pdf-rag-tg-web  ──▶  :5000   │    │  │  │
+                    │  │  │  │  Health check: GET /  expect 200  grace period: 600s                 │    │  │  │
+                    │  │  │  └──────────────────────────────┬───────────────────────────────────────┘    │  │  │
+                    │  │  └─────────────────────────────────┼───────────────────────────────────────────┘  │  │
+                    │  │                      ② HTTP :5000  │                                              │  │
+                    │  │  ┌──────────────────────────────────────────────────────────────────────────────┐ │  │
+                    │  │  │  Private Subnets                                                              │ │  │
+                    │  │  │  ┌─────────────────────────────────────────┐  ┌────────────────────────────┐  │ │  │
+                    │  │  │  │  AZ-1                                    │  │  AZ-2                       │  │ │  │
+                    │  │  │  │  subnet-010e15d4f86ad319a                │  │  subnet-0ca226dfa20288213   │  │ │  │
+                    │  │  │  │  10.0.11.0/24                           │  │  10.0.12.0/24              │  │ │  │
+                    │  │  │  │                                          │  │                            │  │ │  │
+                    │  │  │  │  ┌──────────────────────────────────┐   │  │                            │  │ │  │
+                    │  │  │  │  │  Auto Scaling Group              │   │  │                            │  │ │  │
+                    │  │  │  │  │  pdf-rag-asg-web                 │   │  │                            │  │ │  │
+                    │  │  │  │  │  desired=1  min=1  max=2         │   │  │                            │  │ │  │
+                    │  │  │  │  │  ┌────────────────────────────┐  │   │  │                            │  │ │  │
+                    │  │  │  │  │  │  EC2  t3.small  AL2023     │◀─┼───┼──┘  (spans both AZs)         │  │ │  │
+                    │  │  │  │  │  │  app.py (Flask :5000)      │  │   │                            │  │ │  │
+                    │  │  │  │  │  │  SG: pdf-rag-web-sg        │  │   │                            │  │ │  │
+                    │  │  │  │  │  │  IAM: LabInstanceProfile   │  │   │                            │  │ │  │
+                    │  │  │  │  │  └──────┬─────────────────────┘  │   │                            │  │ │  │
+                    │  │  │  │  └─────────┼───────────────────────┘   │                            │  │ │  │
+                    │  │  │  │            │③ PutObject uploads/        │                            │  │ │  │
+                    │  │  │  │            │⑨ SELECT (read results)     │                            │  │ │  │
+                    │  │  │  │            │                             │                            │  │ │  │
+                    │  │  │  │  ┌─────────────────────────────────┐   │                            │  │ │  │
+                    │  │  │  │  │  Auto Scaling Group             │   │                            │  │ │  │
+                    │  │  │  │  │  pdf-rag-worker-fixed           │   │                            │  │ │  │
+                    │  │  │  │  │  desired=1  min=1  max=1        │   │                            │  │ │  │
+                    │  │  │  │  │  ┌────────────────────────────┐ │   │                            │  │ │  │
+                    │  │  │  │  │  │  EC2  t3.small  AL2023     │ │   │                            │  │ │  │
+                    │  │  │  │  │  │  worker_fixed_size.py      │ │   │                            │  │ │  │
+                    │  │  │  │  │  │  SG: pdf-rag-worker-sg     │ │   │                            │  │ │  │
+                    │  │  │  │  │  │  IAM: LabInstanceProfile   │ │   │                            │  │ │  │
+                    │  │  │  │  │  └────────────────────────────┘ │   │                            │  │ │  │
+                    │  │  │  │  └─────────────────────────────────┘   │                            │  │ │  │
+                    │  │  │  │           ⑥ poll  ⑦ GetObject  ⑧ INSERT│                            │  │ │  │
+                    │  │  │  │  ┌─────────────────────────────────┐   │                            │  │ │  │
+                    │  │  │  │  │  Auto Scaling Group             │   │                            │  │ │  │
+                    │  │  │  │  │  pdf-rag-worker-paragraph       │   │                            │  │ │  │
+                    │  │  │  │  │  desired=1  min=1  max=1        │   │                            │  │ │  │
+                    │  │  │  │  │  ┌────────────────────────────┐ │   │                            │  │ │  │
+                    │  │  │  │  │  │  EC2  t3.small  AL2023     │ │   │                            │  │ │  │
+                    │  │  │  │  │  │  worker_paragraph_aware.py │ │   │                            │  │ │  │
+                    │  │  │  │  │  │  SG: pdf-rag-worker-sg     │ │   │                            │  │ │  │
+                    │  │  │  │  │  │  IAM: LabInstanceProfile   │ │   │                            │  │ │  │
+                    │  │  │  │  │  └────────────────────────────┘ │   │                            │  │ │  │
+                    │  │  │  │  └─────────────────────────────────┘   │                            │  │ │  │
+                    │  │  │  │           ⑥ poll  ⑦ GetObject  ⑧ INSERT│                            │  │ │  │
+                    │  │  │  │  ┌──────────────────────────────────────────────────────────────┐  │ │  │
+                    │  │  │  │  │  Amazon RDS PostgreSQL 15                                    │  │ │  │
+                    │  │  │  │  │  Identifier: pdf-rag-postgres                                │  │ │  │
+                    │  │  │  │  │  Instance: db.t3.micro   Storage: 20 GB gp3                 │  │ │  │
+                    │  │  │  │  │  DB: pdf_rag   User: pdfadmin                               │  │ │  │
+                    │  │  │  │  │  Subnet group: pdf-rag-db-subnets (AZ-1 + AZ-2)             │  │ │  │
+                    │  │  │  │  │  publicly_accessible = false                                 │  │ │  │
+                    │  │  │  │  │  SG: pdf-rag-rds-sg  (port 5432 from web + worker SGs only) │  │ │  │
+                    │  │  │  │  └──────────────────────────────────────────────────────────────┘  │ │  │
+                    │  │  │  └──────────────────────────────────────────┘  └────────────────────────┘  │ │  │
+                    │  │  └────────────────────────────────────────────────────────────────────────────┘ │  │
+                    │  └──────────────────────────────────────────────────────────────────────────────────┘  │
+                    │                                                                                         │
+                    │  ┌─────────────────────────┐   ┌──────────────────────────────┐                        │
+                    │  │  Amazon S3               │   │  Amazon SNS                  │                        │
+                    │  │  pdf-rag-uploads-14fab43a│   │  pdf-rag-s3-upload-events    │                        │
+                    │  │  Region: us-east-1        │   │  arn:aws:sns:us-east-1:      │                        │
+                    │  │  Encryption: AES-256      │   │  453831380334:pdf-rag-       │                        │
+                    │  │  Public access: blocked   │   │  s3-upload-events            │                        │
+                    │  │                           │   │                              │                        │
+                    │  │  uploads/  ─④─▶ SNS ──────┼───┘      ⑤ fan-out             │                        │
+                    │  │  bootstrap/               │              │          │         │                        │
+                    │  └─────────────────────────┘               ▼          ▼         │                        │
+                    │                              ┌─────────────────┐  ┌─────────────────┐                    │
+                    │                              │  Amazon SQS      │  │  Amazon SQS      │                    │
+                    │                              │  pdf-rag-        │  │  pdf-rag-        │                    │
+                    │                              │  fixed-size      │  │  paragraph-aware │                    │
+                    │                              │  VisTimeout: 300s│  │  VisTimeout: 300s│                    │
+                    │                              │  LongPoll: 20s   │  │  LongPoll: 20s   │                    │
+                    │                              │  ⑥◀─ worker poll │  │  ⑥◀─ worker poll │                    │
+                    │                              └─────────────────┘  └─────────────────┘                    │
+                    └─────────────────────────────────────────────────────────────────────────────────────────┘
 
-① User──▶ IGW──▶ ALB    ③ Web──▶ S3 upload       ⑥ Worker polls SQS
-② ALB──▶ Flask:5000     ④ S3──▶ SNS event         ⑦ Worker downloads PDF from S3
-                        ⑤ SNS fans out to SQS     ⑧ Worker writes chunks to RDS
-                                                   ⑨ Web reads results from RDS
+Data Flow:
+  ① User ──HTTP :80──▶ Internet Gateway ──▶ ALB (public subnet)
+  ② ALB ──HTTP :5000──▶ Web EC2 Flask (private subnet, via target group)
+  ③ Web EC2 ──s3:PutObject──▶ S3  uploads/<timestamp>_<uuid>_<filename>.pdf
+  ④ S3 ──ObjectCreated event (prefix: uploads/)──▶ SNS topic
+  ⑤ SNS ──raw fan-out──▶ SQS pdf-rag-fixed-size  AND  SQS pdf-rag-paragraph-aware
+  ⑥ Worker EC2 ──sqs:ReceiveMessage (long-poll 20s)──▶ SQS (each worker its own queue)
+  ⑦ Worker EC2 ──s3:GetObject──▶ S3  (download PDF for processing)
+  ⑧ Worker EC2 ──TCP 5432──▶ RDS  (INSERT chunks, UPDATE processing_runs status)
+  ⑨ Web EC2 ──TCP 5432──▶ RDS  (SELECT documents, chunks, retrieval_results)
+  ⑩ Web & Worker EC2 ──outbound via NAT Gateway──▶ S3/SQS/SSM service endpoints
 ```
 
 **Figure 1.** Architecture of the deployed PDF RAG comparison application.
